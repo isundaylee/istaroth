@@ -228,6 +228,7 @@ pub fn parse_talks(
     let mut coop_group: FxHashMap<i64, Vec<(i64, String)>> = FxHashMap::default();
     let mut talk_candidates: FxHashMap<i64, Vec<String>> = FxHashMap::default();
     let mut free_group: FxHashMap<i64, Vec<(i64, String)>> = FxHashMap::default();
+    let mut standalone_refs = Vec::new();
 
     let handle_group = |group_type: GroupType,
                         rel: &str,
@@ -302,7 +303,17 @@ pub fn parse_talks(
             continue;
         }
         let data = &talk_files[rel];
-        if subdir == "FreeGroup" {
+        if matches!(subdir, "FurnitureGroup" | "SceneryGroup") {
+            // 7.3 adds indexes of existing standalone talks. Keep their agd_talk
+            // paths and verify that TalkExcel and the dialogue files cover them.
+            for talk in data.arr("talks").with_context(|| rel.to_string())? {
+                let id = talk.i("id")?;
+                if init_dialogs.get(&id) != Some(&talk.i("initDialog")?) {
+                    bail!("no matching TalkExcel initDialog for talk {id} in {rel}");
+                }
+                standalone_refs.push((id, rel));
+            }
+        } else if subdir == "FreeGroup" {
             let talk_id =
                 as_i64_lenient(data.f("talkId")?).with_context(|| format!("talkId in {rel}"))?;
             if let Some(quest_id) = free_group_quest_id(&talk_id.to_string()) {
@@ -476,6 +487,11 @@ pub fn parse_talks(
         // dropped as ambiguous
     }
 
+    for (id, rel) in standalone_refs {
+        if !talk_id_to_path.contains_key(&id) {
+            bail!("unresolved standalone talk {id} in {rel}");
+        }
+    }
     Ok(TalkParseResult {
         talk_id_to_path,
         talk_group_id_to_path,
@@ -520,6 +536,29 @@ mod tests {
         let mut sorted_rels: Vec<String> = talk_files.keys().cloned().collect();
         sorted_rels.sort();
         parse_talks(&talk_files, &sorted_rels, tm, &FxHashMap::default()).unwrap()
+    }
+
+    #[test]
+    fn standalone_indexes_require_matching_talks() {
+        for dir in ["FurnitureGroup", "SceneryGroup"] {
+            let index = format!("BinOutput/Talk/{dir}/373175.json");
+            let path = "BinOutput/Talk/10396764638693849842.json".to_string();
+            let mut files = FxHashMap::default();
+            files.insert(
+                index.clone(),
+                json!({"talks": [{"id": 9904101, "initDialog": 990410101}]}),
+            );
+            let mut init = FxHashMap::default();
+            init.insert(9904101, 990410101);
+            assert!(parse_talks(&files, std::slice::from_ref(&index), &empty_tm(), &init).is_err());
+            files.insert(path.clone(), json!({"talkId": 9904101}));
+            let rels = [path.clone(), index];
+            let parsed = parse_talks(&files, &rels, &empty_tm(), &init).unwrap();
+            assert_eq!(parsed.talk_id_to_path[&9904101], path);
+            assert!(parsed.talk_group_id_to_path.is_empty());
+            init.insert(9904101, 1);
+            assert!(parse_talks(&files, &rels, &empty_tm(), &init).is_err());
+        }
     }
 
     #[test]

@@ -554,10 +554,16 @@ fn build_storyboard_quest_to_talk_ids(talk_excel: &[Value]) -> Result<FxHashMap<
 }
 
 /// Coop story graphs.
-fn build_coop_graphs(coop_graph_files: Vec<Value>) -> Result<FxHashMap<i64, CoopStoryGraph>> {
+fn build_coop_graphs(
+    coop_graph_files: Vec<Value>,
+    parse: &TalkParseResult,
+) -> Result<FxHashMap<i64, CoopStoryGraph>> {
     let mut coop_graphs: FxHashMap<i64, CoopStoryGraph> = FxHashMap::default();
     for data in coop_graph_files {
-        let data = deob::deobfuscate_coop_graph_data(data)?;
+        // Stories without talk files never render and can omit their graph entirely.
+        let data = deob::deobfuscate_coop_graph_data(data, |id| {
+            parse.coop_story_to_paths.contains_key(&id)
+        })?;
         let stories = data
             .f("coopInteractionMap")?
             .as_object()
@@ -745,13 +751,13 @@ fn build_localization_id_to_stems(
 
 /// Fold one cutscene variant's video/subtitle references into the stem sets.
 fn collect_cutscene_variant_stems(
-    variant: &Value,
+    variant: Value,
     cutscene_id: i64,
     language_short: &str,
     localization_id_to_stems: &FxHashMap<i64, Vec<String>>,
     subtitle_stem_sets: &mut FxHashMap<String, FxHashSet<i64>>,
 ) -> Result<()> {
-    let Some(video_config) = variant.get("videoConfig") else {
+    let Some(video_config) = deob::cutscene_video_config(variant)? else {
         return Ok(());
     };
     for key in ["videoName", "videoNameOther"] {
@@ -788,27 +794,32 @@ fn collect_cutscene_variant_stems(
 /// variants, whose stems carry no `_Boy`/`_Girl` marker.
 fn build_subtitle_stem_map(
     localization: &[Value],
-    cutscene_files: &[(String, Value)],
+    cutscene_files: Vec<(String, Value)>,
     language_short: &str,
 ) -> Result<FxHashMap<String, Vec<i64>>> {
     let localization_id_to_stems = build_localization_id_to_stems(localization, language_short)?;
     let mut subtitle_stem_sets: FxHashMap<String, FxHashSet<i64>> = FxHashMap::default();
     for (path, data) in cutscene_files {
-        let cutscene_id: i64 = util::path_stem(path).parse().context("cutscene stem")?;
-        let variants = data
-            .as_object()
-            .ok_or_else(|| anyhow!("cutscene file {path} must be an object"))?;
-        for variant in variants.values() {
-            if !variant.is_object() {
-                bail!("cutscene variant in {path} must be an object");
-            }
+        // 7.3 also ships files named by 64-bit asset hashes. These are not
+        // cutscene ids; their subtitles resolve via quest tokens in the stem.
+        let stem = util::path_stem(&path)
+            .parse::<u64>()
+            .context("cutscene stem")?;
+        let Ok(cutscene_id) = u32::try_from(stem) else {
+            continue;
+        };
+        let Value::Object(variants) = data else {
+            bail!("cutscene file {path} must be an object");
+        };
+        for (_, variant) in variants {
             collect_cutscene_variant_stems(
                 variant,
-                cutscene_id,
+                i64::from(cutscene_id),
                 language_short,
                 &localization_id_to_stems,
                 &mut subtitle_stem_sets,
-            )?;
+            )
+            .with_context(|| format!("cutscene variant in {path}"))?;
         }
     }
     Ok(subtitle_stem_sets
@@ -884,7 +895,7 @@ impl Repo {
         let book_series = build_book_series(&excel, &loc_id_to_readable_filename)?;
         let achievement_sections = build_achievement_sections(achievement_tables)?;
         let storyboard_quest_to_talk_ids = build_storyboard_quest_to_talk_ids(&excel.talk)?;
-        let coop_graphs = build_coop_graphs(misc.coop_graph_files)?;
+        let coop_graphs = build_coop_graphs(misc.coop_graph_files, &parse)?;
         let hangout_quest_to_stories =
             build_hangout_quest_to_stories(&excel.coop_interaction, &parse)?;
         let coop_chapter_to_avatar = build_coop_chapter_to_avatar(&excel.coop_chapter)?;
@@ -899,7 +910,7 @@ impl Repo {
         let sub_quest_to_main = build_sub_quest_to_main(&excel.quest)?;
         let talk_to_quest = build_talk_to_quest(&excel.talk)?;
         let subtitle_stem_to_cutscenes =
-            build_subtitle_stem_map(&excel.localization, &misc.cutscene_files, language_short)?;
+            build_subtitle_stem_map(&excel.localization, misc.cutscene_files, language_short)?;
 
         let DialogMaps {
             content_hash: dialog_id_to_content_hash,
@@ -1436,6 +1447,42 @@ struct Misc {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_stories_with_talk_files_require_graphs() {
+        let data = json!({"coopInteractionMap": {
+            "1": {"id": 1},
+            "2": {"id": 2, "startNodeId": 7, "coopMap": {
+                "7": {"coopNodeId": 7, "coopNodeType": "COOP_NODE_END"}
+            }}
+        }});
+        let mut parse = TalkParseResult::default();
+        parse.coop_story_to_paths.insert(2, vec!["2_7.json".into()]);
+        let graphs = build_coop_graphs(vec![data.clone()], &parse).unwrap();
+        assert_eq!(graphs.len(), 1);
+        assert!(graphs.contains_key(&2));
+        parse.coop_story_to_paths.insert(1, vec!["1_1.json".into()]);
+        assert!(build_coop_graphs(vec![data], &parse).is_err());
+    }
+
+    #[test]
+    fn subtitle_bindings_use_cutscene_ids_only() {
+        let video = json!({"normal": {"type": "VIDEO", "DPNNOEAKNGO": {
+            "ELHIBIIOKMN": "Intro.usm", "KHEKBCJHJCG": "", "NOJGBJGBMGD": 123
+        }}});
+        let stems = build_subtitle_stem_map(
+            &[json!({"id": 123, "enPath": "Shared_EN.srt"})],
+            vec![
+                ("1234.json".into(), video.clone()),
+                ("2123370360623100198.json".into(), video.clone()),
+                ("14186662302873173668.json".into(), video),
+            ],
+            "EN",
+        )
+        .unwrap();
+        assert_eq!(stems["Intro_EN"], [1234]);
+        assert_eq!(stems["Shared_EN"], [1234]);
+    }
 
     #[test]
     fn gadget_group_defaults_cover_both_layouts_and_reject_bad_ids() {
