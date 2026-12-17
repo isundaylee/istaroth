@@ -238,10 +238,32 @@ static COMMON: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| 
         ("BGHPAKBEPND", "CUSTOM_paramStr"),
         ("FLBPGKJLNAG", "CUSTOM_addlLocalID"),
         ("PLOJOMIPJGH", "questIDList"),
+        // CNRELWin7.3.0_R50044743_S49994050_D49996788
+        ("OOIJPGHPIAG", "CUSTOM_paramStr"),
+        ("HLIDAAPHNDE", "CUSTOM_addlLocalID"),
+        ("BFJIJPBGAHO", "questIDList"),
+        ("JMJMDIEBPDI", "coopInteractionMap"),
+        ("COFNCOMENOJ", "coopMap"),
+        ("JBBAJJIJGNM", "startNodeId"),
+        ("KDJCPMCDAJK", "coopNodeId"),
+        ("POOEKJPBMJF", "coopNodeType"),
+        ("JJLIIMJFEFB", "nextNodeArray"),
+        ("GFEMEJACBME", "selectList"),
+        ("IHJNCJJFMKP", "dialogId"),
+        ("OLNFHGAEEPE", "coopCondGrp"),
+        ("COGDOPDGKHI", "condCombType"),
+        ("MFJFPAEAGDN", "coopCondList"),
+        ("IBNHLGCIBPE", "enableCond"),
+        ("BFEIAGPEDLO", "savePointId"),
+        ("DPNNOEAKNGO", "videoConfig"),
+        ("ELHIBIIOKMN", "videoName"),
+        ("KHEKBCJHJCG", "videoNameOther"),
+        ("NOJGBJGBMGD", "subtitleId"),
+        ("PECDJNCFCBD", "subtitleIdOther"),
     ])
 });
 
-// Applied before COMMON. In CNRELWin7.2.0_R49086080_S49210135_D49230962 the
+// Applied before COMMON. Since CNRELWin7.2.0_R49086080_S49210135_D49230962 the
 // literal key `questIDList` holds what earlier builds called `contentLocalizedId`,
 // while the real questIDList moved to an obfuscated key (see COMMON).
 static DOCUMENT: LazyLock<HashMap<&'static str, &'static str>> =
@@ -251,6 +273,15 @@ static CITY: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
     HashMap::from([
         // CNRELWin7.2.0_R49086080_S49210135_D49230962
         ("CCOHMABLMMK", "cityNameTextMapHash"),
+        // CNRELWin7.3.0_R50044743_S49994050_D49996788
+        ("EADBOJNODHN", "cityNameTextMapHash"),
+    ])
+});
+
+static LOCALIZATION: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    HashMap::from([
+        // CNRELWin7.3.0_R50044743_S49994050_D49996788
+        ("LAJGDDBHHPP", "id"),
     ])
 });
 
@@ -281,6 +312,12 @@ static ANECDOTE: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|
         ("MGMDAJLHNKJ", "teaserTextMapHash"),
         ("MPDLGALMBIA", "descTextMapHash"),
         ("GBBHHGKCGAF", "isHide"),
+        // CNRELWin7.3.0_R50044743_S49994050_D49996788
+        ("GNLFNPFBMFG", "id"),
+        ("JLJKJGEPJFC", "questIds"),
+        ("HMCHFNGJEOF", "titleTextMapHash"),
+        ("IDFMGGHDBAG", "teaserTextMapHash"),
+        ("LPJLECHHHGF", "descTextMapHash"),
     ])
 });
 
@@ -447,8 +484,28 @@ pub fn deobfuscate_talk_file(data: Value) -> Result<Value> {
     )
 }
 
+pub(crate) fn cutscene_video_config(variant: Value) -> Result<Option<Value>> {
+    let Value::Object(mut variant) = deob_map(variant, &COMMON, &[])? else {
+        bail!("cutscene variant must be an object");
+    };
+    match variant.remove("videoConfig") {
+        Some(config) => Ok(Some(deob_map(config, &COMMON, &[])?)),
+        None if variant.get("type").and_then(Value::as_str) == Some("VIDEO") => {
+            bail!("VIDEO cutscene missing videoConfig");
+        }
+        None => Ok(None),
+    }
+}
+
 fn process_cond_grp(cond_grp: Value) -> Result<Value> {
-    deob_map(cond_grp, &COMMON, &[("coopCondList", process_array_items)])
+    let mut group = deob_map(cond_grp, &COMMON, &[("coopCondList", process_array_items)])?;
+    // 7.3 omits LOGIC_NONE, including on single-condition branches.
+    defaults::apply_field(
+        &mut group,
+        "condCombType",
+        FieldDefault::String("LOGIC_NONE"),
+    )?;
+    Ok(group)
 }
 
 /// Recurse into an optional cond-grp object field in place; an absent, null,
@@ -480,6 +537,10 @@ fn process_coop_select_items(select_list: Vec<Value>) -> Result<Vec<Value>> {
 
 fn deobfuscate_coop_node(node: Value) -> Result<Value> {
     let mut d = deob_map(node, &COMMON, &[])?;
+    // 7.3 omits the empty edge list on terminal nodes only.
+    if d.get("coopNodeType").and_then(Value::as_str) == Some("COOP_NODE_END") {
+        defaults::apply_field(&mut d, "nextNodeArray", FieldDefault::Array)?;
+    }
     if let Some(obj) = d.as_object_mut() {
         match obj.get_mut("selectList") {
             None | Some(Value::Null) => {}
@@ -511,7 +572,10 @@ fn deobfuscate_coop_story(story: Value) -> Result<Value> {
     Ok(d)
 }
 
-pub fn deobfuscate_coop_graph_data(data: Value) -> Result<Value> {
+pub fn deobfuscate_coop_graph_data(
+    data: Value,
+    include_story: impl Fn(i64) -> bool,
+) -> Result<Value> {
     let mut top = deob_map(data, &COMMON, &[])?;
     let Some(obj) = top.as_object_mut() else {
         bail!("coop graph must be an object");
@@ -522,11 +586,13 @@ pub fn deobfuscate_coop_graph_data(data: Value) -> Result<Value> {
     let Value::Object(interaction) = interaction else {
         bail!("coopInteractionMap must be an object");
     };
-    let processed: Result<Map<String, Value>> = interaction
-        .into_iter()
-        .map(|(story_id, story)| Ok((story_id, deobfuscate_coop_story(story)?)))
-        .collect();
-    obj.insert("coopInteractionMap".to_string(), Value::Object(processed?));
+    let mut processed = Map::new();
+    for (story_id, story) in interaction {
+        if include_story(story_id.parse()?) {
+            processed.insert(story_id, deobfuscate_coop_story(story)?);
+        }
+    }
+    obj.insert("coopInteractionMap".to_string(), Value::Object(processed));
     Ok(top)
 }
 
@@ -553,6 +619,10 @@ pub fn deobfuscate_excel_table(table: &str, rows: Vec<Value>) -> Result<Vec<Valu
         "DocumentExcelConfigData.json" => deobfuscate_document_excel_config_data(rows),
         "AnecdoteExcelConfigData.json" => deobfuscate_anecdote_excel_config_data(rows),
         "CityConfigData.json" => rows.into_iter().map(|i| deob_map(i, &CITY, &[])).collect(),
+        "LocalizationExcelConfigData.json" => rows
+            .into_iter()
+            .map(|i| deob_map(i, &LOCALIZATION, &[]))
+            .collect(),
         _ => Ok(rows),
     }
 }
@@ -648,6 +718,19 @@ mod tests {
             data["subQuests"][0]["finishCond"][0]["damageRatio"],
             "QUEST_CONTENT_COMPLETE_ANY_TALK"
         );
+    }
+
+    #[test]
+    fn coop_omitted_defaults_are_scoped_to_known_shapes() {
+        let end = deobfuscate_coop_node(json!({"POOEKJPBMJF": "COOP_NODE_END"})).unwrap();
+        assert_eq!(end["nextNodeArray"], json!([]));
+        let cond = deobfuscate_coop_node(json!({
+            "POOEKJPBMJF": "COOP_NODE_COND",
+            "OLNFHGAEEPE": {"MFJFPAEAGDN": [{"type": "COOP_COND_QUEST_FINISH", "param": [1901503]}]}
+        }))
+        .unwrap();
+        assert!(cond.get("nextNodeArray").is_none());
+        assert_eq!(cond["coopCondGrp"]["condCombType"], "LOGIC_NONE");
     }
 
     #[test]

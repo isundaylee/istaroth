@@ -185,8 +185,8 @@ fn deobfuscate_coop_graph_data() {
     // A Coop story graph, covering the node-graph play-order fields and the
     // COND/END sub-fields (coopCondGrp, savePointId, showCond/enableCond).
     let Some(agd) = agd_path() else { return };
-    let data = deob::deobfuscate_coop_graph_data(load_raw(&agd, "BinOutput/Coop/Coop101401.json"))
-        .unwrap();
+    let raw = load_raw(&agd, "BinOutput/Coop/Coop101401.json");
+    let data = deob::deobfuscate_coop_graph_data(raw, |_| true).unwrap();
 
     let story = &data["coopInteractionMap"]["1900102"];
     assert_eq!(story["id"], 1900102);
